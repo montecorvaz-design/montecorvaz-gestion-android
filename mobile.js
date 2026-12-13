@@ -1,0 +1,361 @@
+const element = id => document.getElementById(id);
+const announce = message => { element("estado").textContent = message; };
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+const MAX = 8_000_000;
+const PREFIX = encoder.encode("MCG1");
+const DRIVE = "https://www.googleapis.com/drive/v3";
+const UPLOAD = "https://www.googleapis.com/upload/drive/v3/files";
+const fromHex = value => Uint8Array.from(value.match(/../g), byte => parseInt(byte, 16));
+const ID = /^[a-zA-Z0-9_-]{10,150}$/;
+let db, config, snapshot, token, expires = 0, oauth, pending = false;
+let pages = [];
+const eur = new Intl.NumberFormat("es-ES", {style: "currency", currency: "EUR"});
+const labels = {
+  party:"Tercero", number:"Factura", date:"Fecha", total:"Total", sentido:"Sentido", name:"Proveedor",
+  product:"Producto", supplier:"Proveedor", quantity:"Cantidad", unit:"Unidad", net:"Sin IVA", gross:"Con IVA", vat:"IVA",
+  ejercicio:"Ejercicio", mes:"Mes", ingresos:"Ingresos", gastos:"Gastos", resultado:"Resultado",
+  actividad:"Actividad", cuota_anual:"Previsión anual", saldo_4T:"Saldo previsto 4T", estado:"Estado", tipo:"Tipo"
+};
+const money = new Set(["total", "net", "gross", "vat", "ingresos", "gastos", "resultado", "cuota_anual", "saldo_4T"]);
+
+function openDb() {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open("montecorvaz-movil", 1);
+    request.onupgradeneeded = () => {
+      request.result.createObjectStore("app");
+      request.result.createObjectStore("queue");
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+function storage(store, method, ...args) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(store, ["put", "delete"].includes(method) ? "readwrite" : "readonly");
+    const request = tx.objectStore(store)[method](...args);
+    tx.oncomplete = () => resolve(request.result);
+    tx.onabort = () => reject(tx.error);
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+function combined(...arrays) {
+  const result = new Uint8Array(arrays.reduce((size, array) => size + array.length, 0));
+  let offset = 0;
+  for (const array of arrays) {
+    result.set(array, offset);
+    offset += array.length;
+  }
+  return result;
+}
+
+async function seal(data) {
+  const nonce = crypto.getRandomValues(new Uint8Array(12));
+  const raw = encoder.encode(JSON.stringify(data));
+  if (raw.length > MAX) throw Error("El lote supera el tamaño permitido. Reduce la resolución.");
+  const encrypted = await crypto.subtle.encrypt({
+    name:"AES-GCM", iv:nonce, additionalData:encoder.encode("MCG1entrada")
+  }, config.key, raw);
+  return combined(PREFIX, nonce, new Uint8Array(encrypted));
+}
+
+async function openPacket(buffer) {
+  const signed = new Uint8Array(buffer);
+  const data = signed.slice(0, -64);
+  if (!await crypto.subtle.verify("Ed25519", config.signer, signed.slice(-64), data))
+    throw Error("La firma de Windows no coincide.");
+  if (data.length < 32 || data.length > MAX + 32 || decoder.decode(data.slice(0, 4)) !== "MCG1")
+    throw Error("Copia de consulta inválida.");
+  const raw = await crypto.subtle.decrypt({
+    name:"AES-GCM", iv:data.slice(4, 16), additionalData:encoder.encode("MCG1consulta")
+  }, config.key, data.slice(16));
+  const result = JSON.parse(decoder.decode(raw));
+  if (result.version !== 1 || !Number.isFinite(Date.parse(result.published))
+      || [...element("apartado").options].some(option => !Array.isArray(result[option.value])))
+    throw Error("Copia de consulta incompatible.");
+  return result;
+}
+
+function encodeFile(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result.split(",", 2)[1]);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+}
+
+function showPages() {
+  element("paginas").replaceChildren(...pages.map((file, index) => {
+    const li = document.createElement("li");
+    li.textContent = file.name + " ";
+    const remove = document.createElement("button");
+    remove.textContent = "Quitar";
+    remove.onclick = () => { pages.splice(index, 1); showPages(); };
+    li.append(remove);
+    return li;
+  }));
+}
+
+async function save() {
+  if (!config) throw Error("Configura primero la conexión y la clave.");
+  const transcript = element("dictado").value.trim();
+  if (!pages.length && !transcript) throw Error("Añade una página o escribe una nota.");
+  if (pages.length > 12 || pages.reduce((sum, file) => sum + file.size, 0) > 5_800_000)
+    throw Error("Máximo 12 páginas y 5,8 MB por lote.");
+  const operation = crypto.randomUUID().replaceAll("-", "");
+  const packet = await seal({operation, kind:pages.length ? "factura" : "dictado",
+                             transcript, pages:await Promise.all(pages.map(encodeFile))});
+  await storage("queue", "put", {operation, packet}, operation);
+  pages = [];
+  element("dictado").value = "";
+  showPages();
+  await queueCount();
+  announce("Guardado en el teléfono.");
+  if (navigator.onLine && Date.now() < expires) await sync();
+}
+
+async function queueCount() {
+  const entries = await storage("queue", "getAll");
+  element("cola").textContent = entries.length + " envíos pendientes de confirmación de Drive.";
+}
+
+async function drive(url, options = {}) {
+  const response = await fetch(url, {...options, headers:{...options.headers, Authorization:"Bearer " + token}});
+  if (response.status === 401) {
+    expires = 0;
+    throw Error("La sesión de Google ha caducado. Pulsa Conectar con Drive.");
+  }
+  return response;
+}
+
+async function index(folder, name, page) {
+  const params = new URLSearchParams({q:"'" + folder + "' in parents and trashed=false and " + name,
+    fields:"nextPageToken,files(id,name,size,appProperties)", orderBy:"name desc", pageSize:"40"});
+  if (page) params.set("pageToken", page);
+  const response = await drive(DRIVE + "/files?" + params);
+  if (!response.ok) throw Error("Drive no autoriza la lectura de la carpeta.");
+  return response.json();
+}
+
+async function upload(entry) {
+  if (!entry.driveId) {
+    const response = await drive(DRIVE + "/files/generateIds?count=1");
+    if (!response.ok) throw Error("Drive no ha reservado el identificador de envío.");
+    entry.driveId = (await response.json()).ids[0];
+    if (!ID.test(entry.driveId)) throw Error("Identificador de Drive inválido.");
+    await storage("queue", "put", entry, entry.operation);
+  }
+  const boundary = "MCG" + crypto.randomUUID();
+  const checksum = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", entry.packet)),
+                              value => value.toString(16).padStart(2, "0")).join("");
+  const metadata = JSON.stringify({id:entry.driveId, name:"entrada-" + entry.operation + ".mcg",
+    parents:[config.inbox], appProperties:{mc_sha256:checksum}});
+  const body = new Blob(["--" + boundary + "\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n",
+    metadata, "\r\n--" + boundary + "\r\nContent-Type: application/octet-stream\r\n\r\n", entry.packet,
+    "\r\n--" + boundary + "--\r\n"]);
+  const response = await drive(UPLOAD + "?uploadType=multipart", {method:"POST",
+    headers:{"Content-Type":"multipart/related; boundary=" + boundary}, body});
+  if (response.status === 409) {
+    const check = await drive(DRIVE + "/files/" + entry.driveId + "?fields=id,parents,appProperties");
+    if (!check.ok) throw Error("Drive no ha confirmado el envío anterior.");
+    const file = await check.json();
+    if (!file.parents?.includes(config.inbox) || file.appProperties?.mc_sha256 !== checksum)
+      throw Error("El archivo reservado no coincide con el envío.");
+  } else if (!response.ok) {
+    throw Error("Drive no ha confirmado el envío. El documento sigue guardado en el teléfono.");
+  }
+  await storage("queue", "delete", entry.operation);
+}
+
+async function sync() {
+  if (pending || !config || !navigator.onLine || Date.now() >= expires) return;
+  pending = true;
+  try {
+    for (const entry of await storage("queue", "getAll")) await upload(entry);
+    const list = await index(config.query, "name contains 'consulta-'");
+    const file = list.files.find(item => /^consulta-\d{8}T\d{12}-consulta-[a-f0-9]{64}\.[a-f0-9]{16}\.mcg$/.test(item.name));
+    if (file) {
+      if (!ID.test(file.id) || !Number.isFinite(Number(file.size)) || Number(file.size) > MAX + 96)
+        throw Error("La copia publicada supera el límite.");
+      const response = await drive(DRIVE + "/files/" + file.id + "?alt=media");
+      if (!response.ok) throw Error("No se pudo leer la última consulta de Drive.");
+      const bytes = await response.arrayBuffer();
+      const next = await openPacket(bytes);
+      if (!snapshot || Date.parse(next.published) >= Date.parse(snapshot.published)) {
+        await storage("app", "put", bytes, "snapshot");
+        snapshot = next;
+      }
+    }
+    announce("Drive sincronizado. Los documentos nuevos aparecerán al procesarlos Windows.");
+    render();
+  } finally {
+    pending = false;
+    await queueCount();
+  }
+}
+
+function render() {
+  const target = element("resultados");
+  target.replaceChildren();
+  if (!snapshot) return;
+  element("publicacion").textContent = "Datos publicados el " + new Date(snapshot.published).toLocaleString("es-ES");
+  const needle = element("buscar").value.trim().toLocaleLowerCase("es-ES");
+  const rows = snapshot[element("apartado").value].filter(row =>
+    Object.values(row).some(value => String(value).toLocaleLowerCase("es-ES").includes(needle)));
+  if (element("apartado").value === "cierres" && rows.length) {
+    const scale = Math.max(1, ...rows.flatMap(row => [Number(row.ingresos), Number(row.gastos)]).filter(Number.isFinite));
+    for (const row of rows.slice(-12)) {
+      const group = document.createElement("section");
+      const title = document.createElement("h2");
+      title.textContent = new Intl.DateTimeFormat("es-ES", {month:"long",year:"numeric",timeZone:"UTC"})
+        .format(new Date(Date.UTC(row.ejercicio, row.mes - 1)));
+      group.append(title);
+      for (const key of ["ingresos", "gastos"]) {
+        if (row[key] == null || !Number.isFinite(Number(row[key]))) continue;
+        const label = document.createElement("label");
+        label.textContent = labels[key] + " · " + eur.format(Number(row[key]));
+        const bar = document.createElement("meter");
+        bar.max = scale;
+        bar.value = Number(row[key]);
+        label.append(bar);
+        group.append(label);
+      }
+      target.append(group);
+    }
+  }
+  for (const row of rows.slice(0, 100)) {
+    const article = document.createElement("article");
+    for (const [key, value] of Object.entries(row)) {
+      if (value == null || !labels[key]) continue;
+      const p = document.createElement("p");
+      const display = money.has(key) ? eur.format(Number(value)) :
+        key === "date" && /^\d{4}-\d{2}-\d{2}$/.test(value) ? value.split("-").reverse().join("/") : value;
+      p.textContent = labels[key] + " · " + display;
+      article.append(p);
+    }
+    if (row.history?.length) {
+      const details = document.createElement("details");
+      const summary = document.createElement("summary");
+      summary.textContent = "Histórico de precios";
+      details.append(summary);
+      for (const quote of row.history) {
+        const p = document.createElement("p");
+        p.textContent = quote.date.split("-").reverse().join("/") + " · " +
+          eur.format(Number(quote.net)) + " sin IVA · " + eur.format(Number(quote.gross)) + " con IVA";
+        details.append(p);
+      }
+      article.append(details);
+    }
+    if (/^https:\/\/(drive|docs)\.google\.com\//.test(row.original ?? "")) {
+      const link = document.createElement("a");
+      link.href = row.original;
+      link.textContent = "Abrir original en Drive";
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      article.append(link);
+    }
+    target.append(article);
+  }
+  if (rows.length > 100) target.append("Primeros 100 resultados de " + rows.length + ". Usa el buscador para acotar.");
+  if (!rows.length) target.textContent = "Sin resultados.";
+}
+
+function report(error) { announce(error.message || "No se pudo completar la operación."); }
+function guarded(action) { return () => Promise.resolve().then(action).catch(report); }
+
+async function setup() {
+  db = await openDb();
+  config = await storage("app", "get", "config");
+  if (config) {
+    element("cliente").value = config.client;
+    element("entrada").value = config.inbox;
+    element("consulta").value = config.query;
+    element("firma").value = config.publicHex;
+    const packet = await storage("app", "get", "snapshot");
+    if (packet) snapshot = await openPacket(packet).catch(() => null);
+  }
+  for (const id of ["camara", "archivos"]) element(id).onchange = event => {
+    pages.push(...event.target.files);
+    event.target.value = "";
+    showPages();
+  };
+  element("guardar").onclick = guarded(save);
+  element("buscar").oninput = render;
+  element("apartado").onchange = render;
+  element("configurar").onclick = guarded(async () => {
+    const client = element("cliente").value.trim();
+    const inbox = element("entrada").value.trim();
+    const query = element("consulta").value.trim();
+    const secret = element("clave").value.trim();
+    const publicHex = element("firma").value.trim();
+    if (!/^[\w.-]+\.apps\.googleusercontent\.com$/.test(client) || !ID.test(inbox)
+        || !ID.test(query) || inbox === query || !/^[0-9a-f]{64}$/i.test(secret) || !/^[0-9a-f]{64}$/i.test(publicHex))
+      throw Error("Revisa el cliente OAuth, las carpetas y la clave de 64 caracteres.");
+    if ((await storage("queue", "getAll")).length) throw Error("Envía la cola antes de cambiar la conexión.");
+    const key = await crypto.subtle.importKey("raw", fromHex(secret),
+                                              "AES-GCM", false, ["encrypt", "decrypt"]);
+    const signer = await crypto.subtle.importKey("raw", fromHex(publicHex), "Ed25519", false, ["verify"]);
+    const next = {client, inbox, query, key, signer, publicHex};
+    await storage("app", "put", next, "config");
+    await storage("app", "delete", "snapshot");
+    config = next;
+    snapshot = undefined;
+    expires = 0;
+    token = undefined;
+    oauth = undefined;
+    element("resultados").replaceChildren();
+    element("publicacion").textContent = "Aún no hay datos sincronizados.";
+    element("clave").value = "";
+    navigator.storage?.persist?.().catch(() => {});
+    announce("Conexión guardada. Pulsa Conectar con Drive.");
+  });
+  const button = element("enviar");
+  button.onclick = () => {
+    if (!config) return announce("Configura primero Google Drive.");
+    if (!navigator.onLine) return announce("Sin Internet. Los documentos siguen guardados.");
+    if (Date.now() < expires) return sync().catch(report);
+    if (!window.google?.accounts?.oauth2) {
+      loadGoogle();
+      return announce("Cargando la conexión con Google. Vuelve a pulsar.");
+    }
+    oauth ??= google.accounts.oauth2.initTokenClient({client_id:config.client,
+      scope:"https://www.googleapis.com/auth/drive.file", include_granted_scopes:false, callback:result => {
+        if (!result.access_token) return announce("Google no concedió acceso a Drive.");
+        token = result.access_token;
+        expires = Date.now() + (Number(result.expires_in) - 30) * 1000;
+        sync().catch(report);
+      }, error_callback:() => announce("No se completó el inicio de sesión de Google.")});
+    oauth.requestAccessToken({prompt:""});
+  };
+  window.addEventListener("online", guarded(async () => {
+    if (!config) return;
+    if (!token || Date.now() >= expires) {
+      announce("Conexión recuperada. Conecta con Drive para reanudar los envíos guardados.");
+      return;
+    }
+    await sync();
+  }));
+  window.addEventListener("focus", guarded(sync));
+  window.setInterval(guarded(sync), 120_000);
+  render();
+  await queueCount();
+}
+
+function loadGoogle() {
+  if (!navigator.onLine || document.getElementById("google-auth")) return;
+  const script = document.createElement("script");
+  script.id = "google-auth";
+  script.src = "https://accounts.google.com/gsi/client";
+  script.onerror = () => script.remove();
+  document.head.append(script);
+}
+
+if (!window.isSecureContext) announce("Abre la aplicación por HTTPS.");
+else {
+  navigator.serviceWorker?.register("./sw.js").catch(report);
+  setup().catch(report);
+  loadGoogle();
+}

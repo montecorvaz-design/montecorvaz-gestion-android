@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Montecorvaz Gestión móvil</title><link rel="manifest" href="manifest.webmanifest"><link rel="stylesheet" href="mobile.css"></head>
+<body><main><h1>Montecorvaz Gestión</h1><p id="estado" role="status"></p>
+<section><h2>Capturar factura</h2>
+<label class="action">Fotografiar página<input id="camara" type="file" accept="image/jpeg,image/png,image/webp" capture="environment"></label>
+<label class="action">Añadir archivos<input id="archivos" type="file" accept="application/pdf,image/jpeg,image/png,image/webp" multiple></label>
+<ol id="paginas"></ol>
+<label>Nota o dictado <textarea id="dictado" maxlength="4000" placeholder="Puedes usar el micrófono del teclado"></textarea></label>
+<button id="guardar">Guardar en cola</button> <button id="enviar">Conectar con Drive</button>
+<p id="cola"></p></section>
+<section><h2>Consultar</h2>
+<p id="publicacion">Aún no hay datos sincronizados.</p>
+<label>Apartado <select id="apartado"><option value="facturas">Facturas</option><option value="proveedores">Proveedores</option><option value="precios">Precios</option><option value="cierres">Ingresos y gastos</option><option value="impuestos">Previsión de IVA</option><option value="envios">Envíos</option></select></label>
+<label>Buscar <input id="buscar" type="search" placeholder="Proveedor, producto o fecha"></label>
+<div id="resultados"></div></section>
+<details><summary>Conexión y clave del dispositivo</summary>
+<label>Cliente OAuth web <input id="cliente" autocomplete="off"></label>
+<label>Carpeta de entrada <input id="entrada" autocomplete="off"></label>
+<label>Carpeta de consulta <input id="consulta" autocomplete="off"></label>
+<label>Clave de intercambio <input id="clave" type="password" maxlength="64" autocomplete="off"></label>
+<label>Clave pública de Windows <input id="firma" maxlength="64" autocomplete="off"></label>
+<button id="configurar">Guardar conexión</button></details>
+
+</main><script src="mobile.js" type="module"></script></body></html>
