@@ -238,11 +238,26 @@ async function uploadPacket(entry, item, title) {
                               value => value.toString(16).padStart(2, "0")).join("");
   const metadata = JSON.stringify({id:item.driveId, name:title,
     parents:[config.inbox], appProperties:{mc_sha256:checksum}});
-  const body = new Blob(["--" + boundary + "\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n",
-    metadata, "\r\n--" + boundary + "\r\nContent-Type: application/octet-stream\r\n\r\n", item.packet,
-    "\r\n--" + boundary + "--\r\n"]);
-  const response = await drive(UPLOAD + "?uploadType=multipart", {method:"POST",
-    headers:{"Content-Type":"multipart/related; boundary=" + boundary}, body});
+  let response;
+  if (item.packet.byteLength > 4_500_000) {
+    response = await drive(UPLOAD + "?uploadType=resumable", {method:"POST",
+      headers:{"Content-Type":"application/json; charset=UTF-8",
+               "X-Upload-Content-Type":"application/octet-stream",
+               "X-Upload-Content-Length":String(item.packet.byteLength)}, body:metadata});
+    if (response.ok) {
+      const session = response.headers.get("Location");
+      if (!session || new URL(session).origin !== new URL(UPLOAD).origin)
+        throw Error("Drive no devolvió una sesión de subida válida. El envío sigue en el teléfono.");
+      response = await drive(session, {method:"PUT",
+        headers:{"Content-Type":"application/octet-stream"}, body:item.packet});
+    }
+  } else {
+    const body = new Blob(["--" + boundary + "\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n",
+      metadata, "\r\n--" + boundary + "\r\nContent-Type: application/octet-stream\r\n\r\n", item.packet,
+      "\r\n--" + boundary + "--\r\n"]);
+    response = await drive(UPLOAD + "?uploadType=multipart", {method:"POST",
+      headers:{"Content-Type":"multipart/related; boundary=" + boundary}, body});
+  }
   if (response.status === 409) {
     const check = await drive(DRIVE + "/files/" + item.driveId + "?fields=id,name,parents,appProperties");
     if (!check.ok) throw Error("Drive no ha confirmado el envío anterior.");
@@ -250,7 +265,7 @@ async function uploadPacket(entry, item, title) {
     if (!file.parents?.includes(config.inbox) || file.name !== title || file.appProperties?.mc_sha256 !== checksum)
       throw Error("El archivo reservado no coincide con el envío.");
   } else if (!response.ok) {
-    throw Error("Drive no ha confirmado el envío. El documento sigue guardado en el teléfono.");
+    throw Error("Drive no ha confirmado el envío (HTTP " + response.status + "). Sigue guardado en el teléfono.");
   }
   item.confirmed = true;
   await storage("queue", "put", entry, entry.operation);
