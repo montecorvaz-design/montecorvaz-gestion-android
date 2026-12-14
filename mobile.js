@@ -224,6 +224,19 @@ async function index(folder, name, page) {
   return response.json();
 }
 
+async function checkIntakeFolder() {
+  const fields = "id,mimeType,trashed,capabilities(canAddChildren)";
+  const response = await drive(DRIVE + "/files/" + config.inbox + "?fields=" + fields);
+  if ([403, 404].includes(response.status))
+    throw Error("Drive no autoriza a esta aplicación a abrir la carpeta de entrada (HTTP " +
+      response.status + "). El envío sigue en el teléfono.");
+  if (!response.ok) throw Error("No se pudo consultar la carpeta de entrada (HTTP " + response.status + ").");
+  const folder = await response.json();
+  if (folder.id !== config.inbox || folder.trashed ||
+      folder.mimeType !== "application/vnd.google-apps.folder" || folder.capabilities?.canAddChildren !== true)
+    throw Error("La carpeta de entrada no permite añadir archivos. El envío sigue en el teléfono.");
+}
+
 async function uploadPacket(entry, item, title) {
   if (item.confirmed) return;
   if (!item.driveId) {
@@ -239,6 +252,7 @@ async function uploadPacket(entry, item, title) {
   const metadata = JSON.stringify({id:item.driveId, name:title,
     parents:[config.inbox], appProperties:{mc_sha256:checksum}});
   let response;
+  let phase = "crear el archivo";
   if (item.packet.byteLength > 4_500_000) {
     response = await drive(UPLOAD + "?uploadType=resumable", {method:"POST",
       headers:{"Content-Type":"application/json; charset=UTF-8",
@@ -248,6 +262,7 @@ async function uploadPacket(entry, item, title) {
       const session = response.headers.get("Location");
       if (!session || new URL(session).origin !== new URL(UPLOAD).origin)
         throw Error("Drive no devolvió una sesión de subida válida. El envío sigue en el teléfono.");
+      phase = "transferir el archivo";
       response = await drive(session, {method:"PUT",
         headers:{"Content-Type":"application/octet-stream"}, body:item.packet});
     }
@@ -265,7 +280,7 @@ async function uploadPacket(entry, item, title) {
     if (!file.parents?.includes(config.inbox) || file.name !== title || file.appProperties?.mc_sha256 !== checksum)
       throw Error("El archivo reservado no coincide con el envío.");
   } else if (!response.ok) {
-    throw Error("Drive no ha confirmado el envío (HTTP " + response.status + "). Sigue guardado en el teléfono.");
+    throw Error("Drive falló al " + phase + " (HTTP " + response.status + "). Sigue guardado en el teléfono.");
   }
   item.confirmed = true;
   await storage("queue", "put", entry, entry.operation);
@@ -281,7 +296,9 @@ async function sync() {
   if (pending || !config || !navigator.onLine || Date.now() >= expires) return;
   pending = true;
   try {
-    for (const entry of await storage("queue", "getAll")) await upload(entry);
+    const entries = await storage("queue", "getAll");
+    if (entries.length) await checkIntakeFolder();
+    for (const entry of entries) await upload(entry);
     const list = await index(config.query, "name contains 'consulta-'");
     const file = list.files.find(item => /^consulta-\d{8}T\d{12}-consulta-[a-f0-9]{64}\.[a-f0-9]{16}\.mcg$/.test(item.name));
     if (file) {
