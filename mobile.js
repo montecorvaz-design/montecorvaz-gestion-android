@@ -52,11 +52,15 @@ function combined(...arrays) {
 }
 
 async function seal(data) {
-  const nonce = crypto.getRandomValues(new Uint8Array(12));
   const raw = encoder.encode(JSON.stringify(data));
-  if (raw.length > MAX) throw Error("El lote supera el tamaño permitido. Reduce la resolución.");
+  if (raw.length > MAX) throw Error("El lote supera el tamaño permitido.");
+  return encrypt(raw, "entrada");
+}
+
+async function encrypt(raw, purpose) {
+  const nonce = crypto.getRandomValues(new Uint8Array(12));
   const encrypted = await crypto.subtle.encrypt({
-    name:"AES-GCM", iv:nonce, additionalData:encoder.encode("MCG1entrada")
+    name:"AES-GCM", iv:nonce, additionalData:encoder.encode("MCG1" + purpose)
   }, config.key, raw);
   return combined(PREFIX, nonce, new Uint8Array(encrypted));
 }
@@ -99,22 +103,102 @@ function showPages() {
   }));
 }
 
+const PAGE_BUDGET = 5_800_000;
+const ORIGINAL_CHUNK = 4_000_000;
+const photoTypes = new Set(["image/jpeg", "image/png", "image/webp"]);
+
+async function compressPhoto(file, budget) {
+  const image = await createImageBitmap(file, {imageOrientation:"from-image"});
+  try {
+    const canvas = document.createElement("canvas");
+    const context = canvas.getContext("2d", {alpha:false});
+    const edge = Math.max(image.width, image.height);
+    for (const limit of [3200, 2600, 2100, 1700]) {
+      const scale = Math.min(1, limit / edge);
+      canvas.width = Math.max(1, Math.round(image.width * scale));
+      canvas.height = Math.max(1, Math.round(image.height * scale));
+      context.fillStyle = "#fff";
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.drawImage(image, 0, 0, canvas.width, canvas.height);
+      for (const quality of [0.88, 0.78, 0.68]) {
+        const jpeg = await new Promise(resolve => canvas.toBlob(resolve, "image/jpeg", quality));
+        if (jpeg?.size && jpeg.size <= budget) return jpeg;
+      }
+    }
+    throw Error("Una foto supera el espacio disponible para una copia legible. Captura la hoja más cerca, sin fondo.");
+  } finally {
+    image.close();
+  }
+}
+
+async function preparePages(files) {
+  const size = files.reduce((total, file) => total + file.size, 0);
+  if (size <= PAGE_BUDGET) return files;
+  const fixedSize = files.filter(file => !photoTypes.has(file.type)).reduce((sum, file) => sum + file.size, 0);
+  const photos = files.filter(file => photoTypes.has(file.type));
+  const available = PAGE_BUDGET - fixedSize;
+  if (!photos.length || available <= 0)
+    throw Error("Los PDF superan el espacio del envío. Los PDF se conservan sin compresión.");
+  const budget = Math.floor(available / photos.length);
+  const prepared = [];
+  for (const file of files) {
+    prepared.push(!photoTypes.has(file.type) || file.size <= budget ? file : await compressPhoto(file, budget));
+  }
+  return prepared;
+}
+
+async function preserveOriginal(file, operation, page) {
+  const parts = Math.ceil(file.size / ORIGINAL_CHUNK);
+  const originals = [];
+  for (let part = 0; part < parts; part++) {
+    const title = "original-" + operation + "-" + (page + 1) + "-" + (part + 1) + ".mcg";
+    const header = encoder.encode(JSON.stringify({
+      operation, page:page + 1, part:part + 1, parts, name:file.name, type:file.type
+    }) + "\n");
+    const bytes = new Uint8Array(await file.slice(part * ORIGINAL_CHUNK, (part + 1) * ORIGINAL_CHUNK).arrayBuffer());
+    originals.push({title, packet:await encrypt(combined(header, bytes), "original")});
+  }
+  return originals;
+}
+
 async function save() {
   if (!config) throw Error("Configura primero la conexión y la clave.");
   const transcript = element("dictado").value.trim();
   if (!pages.length && !transcript) throw Error("Añade una página o escribe una nota.");
-  if (pages.length > 12 || pages.reduce((sum, file) => sum + file.size, 0) > 5_800_000)
-    throw Error("Máximo 12 páginas y 5,8 MB por lote.");
-  const operation = crypto.randomUUID().replaceAll("-", "");
-  const packet = await seal({operation, kind:pages.length ? "factura" : "dictado",
-                             transcript, pages:await Promise.all(pages.map(encodeFile))});
-  await storage("queue", "put", {operation, packet}, operation);
-  pages = [];
-  element("dictado").value = "";
-  showPages();
-  await queueCount();
-  announce("Guardado en el teléfono.");
-  if (navigator.onLine && Date.now() < expires) await sync();
+  if (pages.length > 12) throw Error("Máximo 12 páginas por factura.");
+
+  const selected = pages.slice();
+  const button = element("guardar");
+  if (button.disabled) return;
+  button.disabled = true;
+  try {
+    announce("Preparando las páginas y guardando los originales…");
+    const operation = crypto.randomUUID().replaceAll("-", "");
+    const prepared = await preparePages(selected);
+    const encoded = [];
+    const originals = [];
+    for (const [index, page] of prepared.entries()) {
+      encoded.push(await encodeFile(page));
+      if (page !== selected[index]) originals.push(...await preserveOriginal(selected[index], operation, index));
+    }
+    const packet = await seal({operation, kind:selected.length ? "factura" : "dictado",
+                               transcript, pages:encoded});
+    try {
+      await storage("queue", "put", {operation, packet, originals}, operation);
+    } catch (error) {
+      if (error.name === "QuotaExceededError")
+        throw Error("No hay espacio suficiente en el teléfono. Las páginas siguen seleccionadas.");
+      throw error;
+    }
+    pages = pages.filter(file => !selected.includes(file));
+    if (element("dictado").value.trim() === transcript) element("dictado").value = "";
+    showPages();
+    await queueCount();
+    announce("Guardado en el teléfono.");
+    if (navigator.onLine && Date.now() < expires) await sync();
+  } finally {
+    button.disabled = false;
+  }
 }
 
 async function queueCount() {
@@ -140,33 +224,41 @@ async function index(folder, name, page) {
   return response.json();
 }
 
-async function upload(entry) {
-  if (!entry.driveId) {
+async function uploadPacket(entry, item, title) {
+  if (item.confirmed) return;
+  if (!item.driveId) {
     const response = await drive(DRIVE + "/files/generateIds?count=1");
     if (!response.ok) throw Error("Drive no ha reservado el identificador de envío.");
-    entry.driveId = (await response.json()).ids[0];
-    if (!ID.test(entry.driveId)) throw Error("Identificador de Drive inválido.");
+    item.driveId = (await response.json()).ids[0];
+    if (!ID.test(item.driveId)) throw Error("Identificador de Drive inválido.");
     await storage("queue", "put", entry, entry.operation);
   }
   const boundary = "MCG" + crypto.randomUUID();
-  const checksum = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", entry.packet)),
+  const checksum = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", item.packet)),
                               value => value.toString(16).padStart(2, "0")).join("");
-  const metadata = JSON.stringify({id:entry.driveId, name:"entrada-" + entry.operation + ".mcg",
+  const metadata = JSON.stringify({id:item.driveId, name:title,
     parents:[config.inbox], appProperties:{mc_sha256:checksum}});
   const body = new Blob(["--" + boundary + "\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n",
-    metadata, "\r\n--" + boundary + "\r\nContent-Type: application/octet-stream\r\n\r\n", entry.packet,
+    metadata, "\r\n--" + boundary + "\r\nContent-Type: application/octet-stream\r\n\r\n", item.packet,
     "\r\n--" + boundary + "--\r\n"]);
   const response = await drive(UPLOAD + "?uploadType=multipart", {method:"POST",
     headers:{"Content-Type":"multipart/related; boundary=" + boundary}, body});
   if (response.status === 409) {
-    const check = await drive(DRIVE + "/files/" + entry.driveId + "?fields=id,parents,appProperties");
+    const check = await drive(DRIVE + "/files/" + item.driveId + "?fields=id,name,parents,appProperties");
     if (!check.ok) throw Error("Drive no ha confirmado el envío anterior.");
     const file = await check.json();
-    if (!file.parents?.includes(config.inbox) || file.appProperties?.mc_sha256 !== checksum)
+    if (!file.parents?.includes(config.inbox) || file.name !== title || file.appProperties?.mc_sha256 !== checksum)
       throw Error("El archivo reservado no coincide con el envío.");
   } else if (!response.ok) {
     throw Error("Drive no ha confirmado el envío. El documento sigue guardado en el teléfono.");
   }
+  item.confirmed = true;
+  await storage("queue", "put", entry, entry.operation);
+}
+
+async function upload(entry) {
+  for (const original of entry.originals ?? []) await uploadPacket(entry, original, original.title);
+  await uploadPacket(entry, entry, "entrada-" + entry.operation + ".mcg");
   await storage("queue", "delete", entry.operation);
 }
 
