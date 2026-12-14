@@ -227,9 +227,11 @@ async function index(folder, name, page) {
 async function checkIntakeFolder() {
   const fields = "id,mimeType,trashed,capabilities(canAddChildren)";
   const response = await drive(DRIVE + "/files/" + config.inbox + "?fields=" + fields);
-  if ([403, 404].includes(response.status))
+  if ([403, 404].includes(response.status)) {
+    element("autorizar-entrada").hidden = false;
     throw Error("Drive no autoriza a esta aplicación a abrir la carpeta de entrada (HTTP " +
-      response.status + "). El envío sigue en el teléfono.");
+      response.status + "). Pulsa Autorizar carpeta de entrada. El envío sigue en el teléfono.");
+  }
   if (!response.ok) throw Error("No se pudo consultar la carpeta de entrada (HTTP " + response.status + ").");
   const folder = await response.json();
   if (folder.id !== config.inbox || folder.trashed ||
@@ -390,7 +392,74 @@ function render() {
 function report(error) { announce(error.message || "No se pudo completar la operación."); }
 function guarded(action) { return () => Promise.resolve().then(action).catch(report); }
 
+let pickerLoading;
+function loadPicker() {
+  if (window.google?.picker) return Promise.resolve();
+  pickerLoading ??= new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = "https://apis.google.com/js/api.js";
+    const failure = () => {
+      script.remove();
+      reject(Error("No se pudo cargar el selector de Google Drive."));
+    };
+    script.onerror = failure;
+    script.onload = () => window.gapi.load("picker", {callback:resolve, onerror:failure,
+      timeout:12000, ontimeout:failure});
+    document.head.append(script);
+  }).catch(error => {
+    pickerLoading = undefined;
+    throw error;
+  });
+  return pickerLoading;
+}
+
+function addIntakeAuthorization() {
+  const panel = document.createElement("div");
+  panel.id = "autorizar-entrada";
+  panel.hidden = true;
+  const label = document.createElement("label");
+  label.textContent = "Clave API del selector de Drive ";
+  const key = document.createElement("input");
+  key.type = "password";
+  key.autocomplete = "off";
+  label.append(key);
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = "Autorizar carpeta de entrada";
+  panel.append(label, button);
+  element("enviar").after(panel);
+  button.onclick = guarded(async () => {
+    if (!config || !token || Date.now() >= expires)
+      throw Error("Pulsa Conectar con Drive para renovar la sesión y vuelve a autorizar la carpeta.");
+    const apiKey = key.value.trim();
+    const appId = config.client.match(/^(\d+)-/)?.[1];
+    if (!apiKey || !appId) throw Error("Se necesita la clave API y el cliente web del proyecto de Gestión.");
+    await loadPicker();
+    const picker = window.google.picker;
+    const folders = new picker.DocsView(picker.ViewId.FOLDERS)
+      .setIncludeFolders(true).setSelectFolderEnabled(true);
+    new picker.PickerBuilder().addView(folders).setAppId(appId).setDeveloperKey(apiKey)
+      .setOAuthToken(token).setOrigin(location.origin)
+      .setCallback(async (result) => {
+        if (result.action !== picker.Action.PICKED) return;
+        if (result.docs?.length !== 1 || result.docs[0].id !== config.inbox) {
+          announce("Selecciona la carpeta Entrada Android configurada. El envío sigue en el teléfono.");
+          return;
+        }
+        try {
+          await checkIntakeFolder();
+          panel.hidden = true;
+          key.value = "";
+          await sync();
+        } catch (error) {
+          report(error);
+        }
+      }).build().setVisible(true);
+  });
+}
+
 async function setup() {
+  addIntakeAuthorization();
   db = await openDb();
   config = await storage("app", "get", "config");
   if (config) {
