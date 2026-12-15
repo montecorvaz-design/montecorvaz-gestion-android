@@ -298,9 +298,15 @@ async function sync() {
   if (pending || !config || !navigator.onLine || Date.now() >= expires) return;
   pending = true;
   try {
-    const entries = await storage("queue", "getAll");
-    if (entries.length) await checkIntakeFolder();
-    for (const entry of entries) await upload(entry);
+    let uploadError;
+    try {
+      const entries = await storage("queue", "getAll");
+      if (entries.length) await checkIntakeFolder();
+      for (const entry of entries) await upload(entry);
+    } catch (error) {
+      uploadError = error;
+      if (Date.now() >= expires) throw error;
+    }
     const list = await index(config.query, "name contains 'consulta-'");
     const file = list.files.find(item => /^consulta-\d{8}T\d{12}-consulta-[a-f0-9]{64}\.[a-f0-9]{16}\.mcg$/.test(item.name));
     if (file) {
@@ -315,8 +321,13 @@ async function sync() {
         snapshot = next;
       }
     }
-    announce("Drive sincronizado. Los documentos nuevos aparecerán al procesarlos Windows.");
     render();
+    if (uploadError) {
+      const status = file ? "Consulta actualizada. " : "";
+      announce(status + uploadError.message);
+    } else {
+      announce("Drive sincronizado. Los documentos nuevos aparecerán al procesarlos Windows.");
+    }
   } finally {
     pending = false;
     await queueCount();
