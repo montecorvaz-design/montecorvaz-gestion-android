@@ -10,12 +10,14 @@ const fromHex = value => Uint8Array.from(value.match(/../g), byte => parseInt(by
 const ID = /^[a-zA-Z0-9_-]{10,150}$/;
 let db, config, snapshot, token, expires = 0, oauth, pending = false;
 let pages = [];
+let visibleRows = 100;
 const eur = new Intl.NumberFormat("es-ES", {style: "currency", currency: "EUR"});
 const labels = {
   party:"Tercero", number:"Factura", date:"Fecha", total:"Total", sentido:"Sentido", name:"Proveedor",
   product:"Producto", supplier:"Proveedor", quantity:"Cantidad", unit:"Unidad", net:"Sin IVA", gross:"Con IVA", vat:"IVA",
   ejercicio:"Ejercicio", mes:"Mes", ingresos:"Ingresos", gastos:"Gastos", resultado:"Resultado",
-  actividad:"Actividad", cuota_anual:"Previsión anual", saldo_4T:"Saldo previsto 4T", estado:"Estado", tipo:"Tipo"
+  actividad:"Actividad", cuota_anual:"Previsión anual", saldo_4T:"Saldo previsto 4T", estado:"Estado", tipo:"Tipo",
+  origen:"Origen", archivo:"Archivo", id:"Referencia"
 };
 const money = new Set(["total", "net", "gross", "vat", "ingresos", "gastos", "resultado", "cuota_anual", "saldo_4T"]);
 
@@ -363,10 +365,10 @@ function render() {
       target.append(group);
     }
   }
-  for (const row of rows.slice(0, 100)) {
+  for (const row of rows.slice(0, visibleRows)) {
     const article = document.createElement("article");
     for (const [key, value] of Object.entries(row)) {
-      if (value == null || !labels[key]) continue;
+      if (value == null || !labels[key] || (key === "id" && element("apartado").value !== "envios")) continue;
       const p = document.createElement("p");
       const display = money.has(key) ? eur.format(Number(value)) :
         key === "date" && /^\d{4}-\d{2}-\d{2}$/.test(value) ? value.split("-").reverse().join("/") : value;
@@ -396,7 +398,17 @@ function render() {
     }
     target.append(article);
   }
-  if (rows.length > 100) target.append("Primeros 100 resultados de " + rows.length + ". Usa el buscador para acotar.");
+  if (rows.length > visibleRows) {
+    const more = document.createElement("button");
+    more.type = "button";
+    more.textContent = "Ver más resultados";
+    more.onclick = () => {
+      visibleRows += 100;
+      render();
+      target.children[Math.max(0, visibleRows - 100)]?.scrollIntoView({block: "nearest"});
+    };
+    target.append(more);
+  }
   if (!rows.length) target.textContent = "Sin resultados.";
 }
 
@@ -469,9 +481,60 @@ function addIntakeAuthorization() {
   });
 }
 
+function privateInvoiceChat(value) {
+  const url = new URL(value.trim());
+  const chatPath = /^\/(?:g\/g-p-[a-zA-Z0-9-]+\/)?c\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\/?$/i;
+  if (url.origin !== "https://chatgpt.com" || url.username || url.password || !chatPath.test(url.pathname))
+    throw Error("Pega la dirección del chat privado Entrada de facturas desde la barra del navegador.");
+  return url.origin + url.pathname;
+}
+
+async function setupInvoiceChat() {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = "Fotografiar facturas";
+  const settings = document.createElement("details");
+  const heading = document.createElement("summary");
+  heading.textContent = "Configurar enlace a Entrada de facturas";
+  const label = document.createElement("label");
+  label.textContent = "Dirección del chat privado";
+  const input = document.createElement("input");
+  input.type = "url";
+  input.autocomplete = "off";
+  label.append(input);
+  const saveLink = document.createElement("button");
+  saveLink.type = "button";
+  saveLink.textContent = "Guardar enlace";
+  settings.append(heading, label, saveLink);
+  document.querySelector("main h1").after(button, settings);
+
+  let chat = await storage("app", "get", "invoice-chat");
+  input.value = chat ?? "";
+  button.onclick = () => {
+    if (chat) window.location.assign(chat);
+    else {
+      settings.open = true;
+      input.focus();
+    }
+  };
+  saveLink.onclick = guarded(async () => {
+    const address = privateInvoiceChat(input.value);
+    await storage("app", "put", address, "invoice-chat");
+    chat = address;
+    input.value = address;
+    settings.open = false;
+    announce("Enlace a Entrada de facturas guardado en este dispositivo.");
+  });
+}
+
 async function setup() {
   addIntakeAuthorization();
   db = await openDb();
+  await setupInvoiceChat();
+  const section = element("apartado");
+  section.querySelector('option[value="envios"]').textContent = "Bandeja de facturas";
+  section.value = "envios";
+  element("buscar").placeholder = "Proveedor, factura, origen o referencia";
   config = await storage("app", "get", "config");
   if (config) {
     element("cliente").value = config.client;
@@ -487,8 +550,12 @@ async function setup() {
     showPages();
   };
   element("guardar").onclick = guarded(save);
-  element("buscar").oninput = render;
-  element("apartado").onchange = render;
+  const refreshResults = () => {
+    visibleRows = 100;
+    render();
+  };
+  element("buscar").oninput = refreshResults;
+  element("apartado").onchange = refreshResults;
   element("configurar").onclick = guarded(async () => {
     const client = element("cliente").value.trim();
     const inbox = element("entrada").value.trim();
