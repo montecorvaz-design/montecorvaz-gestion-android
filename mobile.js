@@ -211,7 +211,7 @@ async function save() {
 
 async function queueCount() {
   const entries = await storage("queue", "getAll");
-  element("cola").textContent = entries.length + " envíos pendientes de confirmación de Drive.";
+  element("cola").textContent = entries.length + " envíos pendientes de confirmación de Windows.";
 }
 
 async function drive(url, options = {}) {
@@ -299,7 +299,16 @@ async function uploadPacket(entry, item, title) {
 async function upload(entry) {
   for (const original of entry.originals ?? []) await uploadPacket(entry, original, original.title);
   await uploadPacket(entry, entry, "entrada-" + entry.operation + ".mcg");
-  await storage("queue", "delete", entry.operation);
+  // Drive confirma el almacenamiento; la consulta firmada confirma la recepción.
+
+}
+
+async function clearConfirmed(rows) {
+  const received = new Set(rows.filter(row => row.origen === "Android").map(row => row.id));
+  for (const entry of await storage("queue", "getAll")) {
+    if (entry.confirmed && received.has(entry.operation))
+      await storage("queue", "delete", entry.operation);
+  }
 }
 
 async function sync() {
@@ -309,8 +318,9 @@ async function sync() {
     let uploadError;
     try {
       const entries = await storage("queue", "getAll");
-      if (entries.length) await checkIntakeFolder();
-      for (const entry of entries) await upload(entry);
+      const unsent = entries.filter(entry => !entry.confirmed);
+      if (unsent.length) await checkIntakeFolder();
+      for (const entry of unsent) await upload(entry);
     } catch (error) {
       uploadError = error;
       if (Date.now() >= expires) throw error;
@@ -327,6 +337,7 @@ async function sync() {
       if (!snapshot || Date.parse(next.published) >= Date.parse(snapshot.published)) {
         await storage("app", "put", bytes, "snapshot");
         snapshot = next;
+        await clearConfirmed(next.envios);
       }
     }
     render();
@@ -649,6 +660,14 @@ function privateInvoiceChat(value) {
   return url.origin + url.pathname;
 }
 
+function privateCompanyProject(value) {
+  const url = new URL(value.trim());
+  const project = url.pathname.match(/^\/g\/(g-p-[a-zA-Z0-9-]+?)(?:\/(?:project|c\/[0-9a-f-]{36}))?\/?$/i);
+  if (url.origin !== "https://chatgpt.com" || url.username || url.password || !project)
+    throw Error("Pega la dirección privada del proyecto Mi empresa.");
+  return url.origin + "/g/" + project[1] + "/project";
+}
+
 async function setupInvoiceChat() {
   const button = document.createElement("button");
   button.type = "button";
@@ -689,11 +708,8 @@ async function setupInvoiceChat() {
     }
   };
   companySave.onclick = guarded(async () => {
-    const url = new URL(companyInput.value.trim());
-    if (url.origin !== "https://chatgpt.com" || url.username || url.password ||
-        !/^\/g\/g-p-[a-zA-Z0-9-]+(?:\/project)?\/?$/.test(url.pathname))
-      throw Error("Pega la dirección privada del proyecto Mi empresa.");
-    project = url.origin + url.pathname;
+    project = privateCompanyProject(companyInput.value);
+    companyInput.value = project;
     await storage("app","put",project,"company-project");
     announce("Enlace a Mi empresa guardado en este dispositivo.");
   });
@@ -712,6 +728,11 @@ async function setupInvoiceChat() {
     const address = privateInvoiceChat(input.value);
     await storage("app", "put", address, "invoice-chat");
     chat = address;
+    if (!project && new URL(address).pathname.startsWith("/g/")) {
+      project = privateCompanyProject(address);
+      await storage("app","put",project,"company-project");
+      companyInput.value = project;
+    }
     input.value = address;
     settings.open = false;
     announce("Enlace a Entrada de facturas guardado en este dispositivo.");
