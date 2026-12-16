@@ -1,4 +1,4 @@
-const cache = "montecorvaz-movil-9";
+const cache = "montecorvaz-movil-10";
 const shell = ["./", "./mobile.js", "./mobile.css", "./manifest.webmanifest", "./icon-192.png", "./icon-512.png"];
 self.addEventListener("install", event => event.waitUntil(caches.open(cache).then(store => store.addAll(shell))));
 self.addEventListener("activate", event => event.waitUntil((async () => {

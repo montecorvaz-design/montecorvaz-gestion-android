@@ -1,20 +1,36 @@
 <!doctype html>
 <html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Montecorvaz Gestión móvil</title><link rel="manifest" href="manifest.webmanifest"><link rel="stylesheet" href="mobile.css"></head>
-<body><main><h1>Montecorvaz Gestión</h1><p id="estado" role="status"></p>
-<section><h2>Capturar factura</h2>
+<body><main>
+<header><p>MONTECORVAZ</p><h1>Gestión</h1><div id="acciones"></div></header>
+<p id="estado" role="status"></p><p id="publicacion" aria-live="polite">Aún no hay datos sincronizados.</p>
+<nav id="navegar" aria-label="Apartados">
+<button data-view="inicio" aria-current="page">◫ Inicio</button>
+<button data-view="envios">▤ Facturas</button>
+<button data-view="caja">▣ Caja</button>
+<button data-view="bancos">▥ Bancos</button>
+<button data-view="proveedores">♙ Proveedores</button>
+<button data-view="precios">⇄ Precios</button>
+<button data-view="impuestos">◇ Fiscalidad</button>
+<button data-view="ajustes">⚙ Ajustes</button>
+</nav>
+<div class="periodo"><label>Ejercicio <select id="ejercicio"></select></label>
+<label>Periodo <select id="periodo"><option value="">Año completo</option></select></label></div>
+<section id="inicio"><h2>Resumen económico</h2><div id="economia" class="metricas"></div>
+<h3>Evolución por mes</h3><div id="grafico"></div></section>
+<section id="captura"><details><summary>Captura directa y cola</summary>
 <label class="action">Fotografiar página<input id="camara" type="file" accept="image/jpeg,image/png,image/webp" capture="environment"></label>
 <label class="action">Añadir archivos<input id="archivos" type="file" accept="application/pdf,image/jpeg,image/png,image/webp" multiple></label>
 <ol id="paginas"></ol>
 <label>Nota o dictado <textarea id="dictado" maxlength="4000" placeholder="Puedes usar el micrófono del teclado"></textarea></label>
 <button id="guardar">Guardar en cola</button> <button id="enviar">Conectar con Drive</button>
-<p id="cola"></p></section>
-<section><h2>Consultar</h2>
-<p id="publicacion">Aún no hay datos sincronizados.</p>
-<label>Apartado <select id="apartado"><option value="facturas">Facturas</option><option value="proveedores">Proveedores</option><option value="precios">Precios</option><option value="cierres">Ingresos y gastos</option><option value="impuestos">Previsión de IVA</option><option value="envios">Envíos</option></select></label>
+<p id="cola"></p></details></section>
+<section id="consultar" hidden><h2 id="titulo-apartado">Bandeja de facturas</h2>
+<select id="apartado" hidden aria-label="Apartado"><option value="facturas">Facturas contabilizadas</option><option value="envios">Bandeja de facturas</option><option value="caja">Caja diaria</option><option value="bancos">Bancos</option><option value="proveedores">Proveedores</option><option value="precios">Comparador de precios</option><option value="impuestos">Fiscalidad</option></select>
+<button id="alternar-facturas" type="button" hidden>Ver facturas contabilizadas</button>
 <label>Buscar <input id="buscar" type="search" placeholder="Proveedor, producto o fecha"></label>
 <div id="resultados"></div></section>
-<details><summary>Conexión y clave del dispositivo</summary>
+<section id="ajustes" hidden><h2>Ajustes</h2><div id="enlaces"></div><details><summary>Conexión y clave del dispositivo</summary>
 <label>Cliente OAuth web <input id="cliente" autocomplete="off"></label>
 <label>Carpeta de entrada <input id="entrada" autocomplete="off"></label>
 <label>Carpeta de consulta <input id="consulta" autocomplete="off"></label>
@@ -22,4 +38,4 @@
 <label>Clave pública de Windows <input id="firma" maxlength="64" autocomplete="off"></label>
 <button id="configurar">Guardar conexión</button></details>
 
-</main><script src="mobile.js" type="module"></script></body></html>
+</section></main><script src="mobile.js" type="module"></script></body></html>

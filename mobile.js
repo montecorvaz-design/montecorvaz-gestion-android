@@ -10,6 +10,7 @@ const fromHex = value => Uint8Array.from(value.match(/../g), byte => parseInt(by
 const ID = /^[a-zA-Z0-9_-]{10,150}$/;
 let db, config, snapshot, token, expires = 0, oauth, pending = false;
 let pages = [];
+let view = "inicio";
 let visibleRows = 100;
 const eur = new Intl.NumberFormat("es-ES", {style: "currency", currency: "EUR"});
 const labels = {
@@ -17,9 +18,12 @@ const labels = {
   product:"Producto", supplier:"Proveedor", quantity:"Cantidad", unit:"Unidad", net:"Sin IVA", gross:"Con IVA", vat:"IVA",
   ejercicio:"Ejercicio", mes:"Mes", ingresos:"Ingresos", gastos:"Gastos", resultado:"Resultado",
   actividad:"Actividad", cuota_anual:"Previsión anual", saldo_4T:"Saldo previsto 4T", estado:"Estado", tipo:"Tipo",
-  origen:"Origen", archivo:"Archivo", id:"Referencia"
+  origen:"Origen", archivo:"Archivo", id:"Referencia", desk:"Caja", opening:"Fondo inicial",
+  cash_sales:"Ventas en efectivo", other_in:"Otros ingresos", expenses:"Gastos", withdrawals:"Retiradas",
+  physical:"Efectivo contado", expected:"Efectivo esperado", difference:"Diferencia", account:"Cuenta",
+  description:"Concepto", amount:"Importe"
 };
-const money = new Set(["total", "net", "gross", "vat", "ingresos", "gastos", "resultado", "cuota_anual", "saldo_4T"]);
+const money = new Set(["total", "net", "gross", "vat", "ingresos", "gastos", "resultado", "cuota_anual", "saldo_4T", "opening", "cash_sales", "other_in", "expenses", "withdrawals", "physical", "expected", "difference", "amount"]);
 
 function openDb() {
   return new Promise((resolve, reject) => {
@@ -79,7 +83,8 @@ async function openPacket(buffer) {
   }, config.key, data.slice(16));
   const result = JSON.parse(decoder.decode(raw));
   if (result.version !== 1 || !Number.isFinite(Date.parse(result.published))
-      || [...element("apartado").options].some(option => !Array.isArray(result[option.value])))
+      || ["facturas","envios","cierres","precios","proveedores","impuestos"].some(key => !Array.isArray(result[key]))
+      || ["caja","bancos"].some(key => key in result && !Array.isArray(result[key])))
     throw Error("Copia de consulta incompatible.");
   return result;
 }
@@ -226,17 +231,17 @@ async function index(folder, name, page) {
   return response.json();
 }
 
-async function checkIntakeFolder() {
+async function checkIntakeFolder(folderId = config.inbox) {
   const fields = "id,mimeType,trashed,capabilities(canAddChildren)";
-  const response = await drive(DRIVE + "/files/" + config.inbox + "?fields=" + fields);
+  const response = await drive(DRIVE + "/files/" + folderId + "?fields=" + fields);
   if ([403, 404].includes(response.status)) {
     element("autorizar-entrada").hidden = false;
     throw Error("Drive no autoriza a esta aplicación a abrir la carpeta de entrada (HTTP " +
-      response.status + "). Pulsa Autorizar carpeta de entrada. El envío sigue en el teléfono.");
+      response.status + "). Revisa la entrada privada en Ajustes. El envío sigue en el teléfono.");
   }
   if (!response.ok) throw Error("No se pudo consultar la carpeta de entrada (HTTP " + response.status + ").");
   const folder = await response.json();
-  if (folder.id !== config.inbox || folder.trashed ||
+  if (folder.id !== folderId || folder.trashed ||
       folder.mimeType !== "application/vnd.google-apps.folder" || folder.capabilities?.canAddChildren !== true)
     throw Error("La carpeta de entrada no permite añadir archivos. El envío sigue en el teléfono.");
 }
@@ -336,35 +341,120 @@ async function sync() {
   }
 }
 
+function setView(next) {
+  view = next;
+  for (const id of ["inicio","ajustes"]) element(id).hidden = next !== id;
+  const lists = !["inicio","ajustes"].includes(next);
+  element("consultar").hidden = !lists;
+  element("alternar-facturas").hidden = !["envios","facturas"].includes(next);
+  for (const button of element("navegar").querySelectorAll("button")) {
+    if (button.dataset.view === (next === "facturas" ? "envios" : next))
+      button.setAttribute("aria-current","page");
+    else button.removeAttribute("aria-current");
+  }
+  if (lists) {
+    element("apartado").value = next;
+    element("titulo-apartado").textContent = element("apartado").selectedOptions[0].textContent;
+    element("alternar-facturas").textContent = next === "facturas" ? "Ver bandeja de revisión" : "Ver facturas registradas";
+  }
+  visibleRows = 100;
+  render();
+}
+
+function periodMatches(row) {
+  const match = /^(\d{4})-(\d{2})/.exec(row.date ?? "");
+  const year = String(row.ejercicio ?? match?.[1] ?? "");
+  const month = String(row.mes ?? Number(match?.[2]));
+  return (!year || !element("ejercicio").value || year === element("ejercicio").value) &&
+    (!element("periodo").value || month === "NaN" || month === element("periodo").value);
+}
+
+function showEconomy() {
+  const sources = snapshot ?? {};
+  const yearSelect = element("ejercicio");
+  const years = [...new Set(Object.values(sources).filter(Array.isArray).flatMap(rows =>
+    rows.map(row => String(row.ejercicio ?? /^(\d{4})-/.exec(row.date ?? "")?.[1] ?? ""))))].filter(Boolean).sort().reverse();
+  if ([...yearSelect.options].map(item => item.value).join() !== years.join()) {
+    const current = yearSelect.value;
+    yearSelect.replaceChildren(...years.map(year => new Option(year,year)));
+    if (years.includes(current)) yearSelect.value = current;
+  }
+  const closes = (sources.cierres ?? []).filter(periodMatches).sort((a,b) => a.mes - b.mes);
+  const scope = element("periodo").value ? 1 : 12;
+  const sum = (rows,key) => rows.length && rows.every(row => row[key] != null && Number.isFinite(Number(row[key])))
+    ? eur.format(rows.reduce((total,row) => total + Number(row[key]),0)) : "No disponible";
+  const taxes = (sources.impuestos ?? []).filter(row => String(row.ejercicio) === yearSelect.value);
+  const dashboard = element("economia");
+  dashboard.replaceChildren();
+  for (const [label,value] of [
+    ["Ingresos confirmados",sum(closes,"ingresos")], ["Gastos confirmados",sum(closes,"gastos")],
+    ["Beneficio de cierres",sum(closes,"resultado")], ["Previsión anual de IVA",sum(taxes,"cuota_anual")],
+    ["Cobertura del periodo",closes.length + " de " + scope + " cierres"]
+  ]) {
+    const card = document.createElement("div");
+    card.className = "metrica";
+    const amount = document.createElement("strong");
+    amount.textContent = value;
+    card.append(label,amount);
+    dashboard.append(card);
+  }
+  const chart = element("grafico");
+  chart.replaceChildren();
+  const max = Math.max(1,...closes.flatMap(row => [Number(row.ingresos),Number(row.gastos)]).filter(Number.isFinite));
+  for (const row of closes) {
+    const group = document.createElement("div");
+    const month = document.createElement("strong");
+    month.textContent = new Intl.DateTimeFormat("es-ES",{month:"long",timeZone:"UTC"})
+      .format(new Date(Date.UTC(row.ejercicio,row.mes-1,1)));
+    group.append(month);
+    for (const key of ["ingresos","gastos"]) {
+      if (row[key] == null || !Number.isFinite(Number(row[key]))) continue;
+      const label = document.createElement("label");
+      label.className = "fila-grafico";
+      const meter = document.createElement("meter");
+      meter.max = max;
+      meter.value = Number(row[key]);
+      label.append(labels[key] + " " + eur.format(meter.value),meter);
+      group.append(label);
+    }
+    chart.append(group);
+  }
+  if (!closes.length) chart.textContent = "No hay cierres confirmados en este periodo.";
+}
+
+function addDetail(article,title,items,fields) {
+  if (!Array.isArray(items) || !items.length) return;
+  const detail = document.createElement("details");
+  const heading = document.createElement("summary");
+  heading.textContent = title;
+  detail.append(heading);
+  for (const row of items) {
+    const p = document.createElement("p");
+    p.textContent = Object.entries(fields).filter(([key]) => row[key] != null)
+      .map(([key,label]) => label + " " + row[key]).join(" · ") || "Sin detalle disponible";
+    detail.append(p);
+  }
+  article.append(detail);
+}
+
 function render() {
   const target = element("resultados");
   target.replaceChildren();
-  if (!snapshot) return;
+  showEconomy();
+  if (!snapshot) {
+    target.textContent = "Sin datos sincronizados.";
+    return;
+  }
   element("publicacion").textContent = "Datos publicados el " + new Date(snapshot.published).toLocaleString("es-ES");
   const needle = element("buscar").value.trim().toLocaleLowerCase("es-ES");
-  const rows = snapshot[element("apartado").value].filter(row =>
-    Object.values(row).some(value => String(value).toLocaleLowerCase("es-ES").includes(needle)));
-  if (element("apartado").value === "cierres" && rows.length) {
-    const scale = Math.max(1, ...rows.flatMap(row => [Number(row.ingresos), Number(row.gastos)]).filter(Number.isFinite));
-    for (const row of rows.slice(-12)) {
-      const group = document.createElement("section");
-      const title = document.createElement("h2");
-      title.textContent = new Intl.DateTimeFormat("es-ES", {month:"long",year:"numeric",timeZone:"UTC"})
-        .format(new Date(Date.UTC(row.ejercicio, row.mes - 1)));
-      group.append(title);
-      for (const key of ["ingresos", "gastos"]) {
-        if (row[key] == null || !Number.isFinite(Number(row[key]))) continue;
-        const label = document.createElement("label");
-        label.textContent = labels[key] + " · " + eur.format(Number(row[key]));
-        const bar = document.createElement("meter");
-        bar.max = scale;
-        bar.value = Number(row[key]);
-        label.append(bar);
-        group.append(label);
-      }
-      target.append(group);
-    }
+  const selected = snapshot[element("apartado").value];
+  if (!Array.isArray(selected)) {
+    target.textContent = "Este apartado aún no se ha publicado desde Windows.";
+    return;
   }
+  const rows = selected.filter(row =>
+    (view === "proveedores" || periodMatches(row)) &&
+    Object.values(row).some(value => String(value).toLocaleLowerCase("es-ES").includes(needle)));
   for (const row of rows.slice(0, visibleRows)) {
     const article = document.createElement("article");
     for (const [key, value] of Object.entries(row)) {
@@ -375,6 +465,20 @@ function render() {
       p.textContent = labels[key] + " · " + display;
       article.append(p);
     }
+    if (view === "envios") {
+      const absent = [["party","Proveedor"],["date","Fecha"],["number","Número"],["total","Importe"]]
+        .filter(([key]) => row[key] == null).map(([,label]) => label);
+      if (absent.length) {
+        const p = document.createElement("p");
+        p.textContent = "Sin datos de " + absent.join(", ").toLowerCase();
+        article.append(p);
+      }
+      addDetail(article,"Impuestos",row.taxes,{base:"Base",rate:"IVA %",vat:"Cuota",surcharge:"Recargo"});
+      addDetail(article,"Productos y precios",row.lines,{description:"Producto",product:"Producto",
+        quantity:"Cantidad",unit_price:"Precio unitario",line_net:"Neto"});
+    }
+    if (view === "facturas")
+      addDetail(article,"Impuestos",row.taxes,{base:"Base",rate:"IVA %",vat:"Cuota",surcharge:"Recargo"});
     if (row.history?.length) {
       const details = document.createElement("details");
       const summary = document.createElement("summary");
@@ -450,7 +554,7 @@ function addIntakeAuthorization() {
   button.type = "button";
   button.textContent = "Autorizar carpeta de entrada";
   panel.append(label, button);
-  element("enviar").after(panel);
+  element("ajustes").append(panel);
   button.onclick = guarded(async () => {
     if (!config || !token || Date.now() >= expires)
       throw Error("Pulsa Conectar con Drive para renovar la sesión y vuelve a autorizar la carpeta.");
@@ -506,13 +610,44 @@ async function setupInvoiceChat() {
   saveLink.type = "button";
   saveLink.textContent = "Guardar enlace";
   settings.append(heading, label, saveLink);
-  document.querySelector("main h1").after(button, settings);
+  element("acciones").append(button);
+  element("enlaces").append(settings);
+  const company = document.createElement("button");
+  company.textContent = "Mi empresa";
+  element("acciones").append(company);
+  const companyLabel = document.createElement("label");
+  companyLabel.textContent = "Dirección del proyecto Mi empresa";
+  const companyInput = document.createElement("input");
+  companyInput.type = "url";
+  companyLabel.append(companyInput);
+  const companySave = document.createElement("button");
+  companySave.textContent = "Guardar enlace a Mi empresa";
+  element("enlaces").append(companyLabel,companySave);
+  let project = await storage("app","get","company-project");
+  companyInput.value = project ?? "";
+  company.onclick = () => {
+    if (project) window.location.assign(project);
+    else {
+      setView("ajustes");
+      companyInput.focus();
+    }
+  };
+  companySave.onclick = guarded(async () => {
+    const url = new URL(companyInput.value.trim());
+    if (url.origin !== "https://chatgpt.com" || url.username || url.password ||
+        !/^\/g\/g-p-[a-zA-Z0-9-]+(?:\/project)?\/?$/.test(url.pathname))
+      throw Error("Pega la dirección privada del proyecto Mi empresa.");
+    project = url.origin + url.pathname;
+    await storage("app","put",project,"company-project");
+    announce("Enlace a Mi empresa guardado en este dispositivo.");
+  });
 
   let chat = await storage("app", "get", "invoice-chat");
   input.value = chat ?? "";
   button.onclick = () => {
     if (chat) window.location.assign(chat);
     else {
+      setView("ajustes");
       settings.open = true;
       input.focus();
     }
@@ -527,13 +662,83 @@ async function setupInvoiceChat() {
   });
 }
 
+async function setupPrivateIntake() {
+  const panel = document.createElement("details");
+  const heading = document.createElement("summary");
+  heading.textContent = "Entrada privada de Android";
+  const prepare = document.createElement("button");
+  prepare.textContent = "Preparar carpeta privada";
+  const activate = document.createElement("button");
+  activate.textContent = "Activar al confirmar Windows";
+  const result = document.createElement("p");
+  result.setAttribute("role","status");
+  panel.append(heading,prepare,activate,result);
+  element("ajustes").append(panel);
+  const show = id => { result.textContent = "Identificador para Windows · " + id; };
+  let candidate = await storage("app","get","private-intake");
+  if (candidate) show(candidate);
+  const checkSession = () => {
+    if (!config || !token || Date.now() >= expires || pending)
+      throw Error("Conecta con Drive y espera a que termine la sincronización.");
+  };
+  prepare.onclick = guarded(async () => {
+    checkSession();
+    prepare.disabled = true;
+    try {
+      if (!candidate) {
+        const response = await drive(DRIVE + "/files/generateIds?count=1");
+        if (!response.ok) throw Error("Drive no pudo reservar la carpeta.");
+        const id = (await response.json()).ids?.[0];
+        if (!ID.test(id ?? "")) throw Error("Identificador de Drive no válido.");
+        await storage("app","put",id,"private-intake");
+        candidate = id;
+      }
+      const response = await drive(DRIVE + "/files?fields=id", {
+        method:"POST", headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({id:candidate,name:"Montecorvaz Gestión - Entrada Android privada",
+          mimeType:"application/vnd.google-apps.folder"})
+      });
+      if (!response.ok && response.status !== 409) throw Error("Drive no pudo crear la carpeta privada.");
+      await checkIntakeFolder(candidate);
+      show(candidate);
+    } finally { prepare.disabled = false; }
+  });
+  activate.onclick = guarded(async () => {
+    checkSession();
+    pending = true;
+    try {
+      if (!candidate || snapshot?.entrada_privada !== candidate)
+        throw Error("Aún falta la confirmación de Windows para esta carpeta. La cola sigue guardada.");
+      const queued = await storage("queue","getAll");
+      if (candidate !== config.inbox && queued.some(entry =>
+          [entry,...(entry.originals ?? [])].some(item => item.driveId || item.confirmed)))
+        throw Error("Hay una subida iniciada en la carpeta anterior. La cola se conserva para rescate.");
+      await checkIntakeFolder(candidate);
+      const next = {...config,inbox:candidate};
+      await storage("app","put",next,"config");
+      config = next;
+      element("entrada").value = candidate;
+    } finally { pending = false; }
+    await sync();
+  });
+}
+
 async function setup() {
   addIntakeAuthorization();
   db = await openDb();
   await setupInvoiceChat();
+  await setupPrivateIntake();
   const section = element("apartado");
   section.querySelector('option[value="envios"]').textContent = "Bandeja de facturas";
   section.value = "envios";
+  for (let month=1; month<=12; month++)
+    element("periodo").add(new Option(new Intl.DateTimeFormat("es-ES",{month:"long",timeZone:"UTC"})
+      .format(new Date(Date.UTC(2026,month-1,1))),String(month)));
+  element("navegar").onclick = event => {
+    const button = event.target.closest("button[data-view]");
+    if (button) { element("buscar").value = ""; setView(button.dataset.view); }
+  };
+  element("alternar-facturas").onclick = () => setView(view === "envios" ? "facturas" : "envios");
   element("buscar").placeholder = "Proveedor, factura, origen o referencia";
   config = await storage("app", "get", "config");
   if (config) {
@@ -554,6 +759,8 @@ async function setup() {
     visibleRows = 100;
     render();
   };
+  element("ejercicio").onchange = refreshResults;
+  element("periodo").onchange = refreshResults;
   element("buscar").oninput = refreshResults;
   element("apartado").onchange = refreshResults;
   element("configurar").onclick = guarded(async () => {
@@ -584,6 +791,7 @@ async function setup() {
     announce("Conexión guardada. Pulsa Conectar con Drive.");
   });
   const button = element("enviar");
+  element("acciones").append(button);
   button.onclick = () => {
     if (!config) return announce("Configura primero Google Drive.");
     if (!navigator.onLine) return announce("Sin Internet. Los documentos siguen guardados.");
