@@ -739,6 +739,36 @@ async function setupInvoiceChat() {
   });
 }
 
+function moveReservedQueue(previous, next) {
+  return new Promise((resolve,reject) => {
+    const tx = db.transaction(["app","queue"],"readwrite");
+    const app = tx.objectStore("app");
+    const queue = tx.objectStore("queue");
+    const current = app.get("config");
+    current.onsuccess = () => {
+      if (current.result?.inbox !== previous.inbox) {
+        tx.abort();
+        return;
+      }
+      const entries = queue.getAll();
+      entries.onsuccess = () => {
+        for (const entry of entries.result) {
+          const clone = structuredClone(entry);
+          for (const item of [clone,...(clone.originals ?? [])]) {
+            delete item.driveId;
+            delete item.confirmed;
+          }
+          app.put(entry,"rescue:"+entry.operation);
+          queue.put(clone,clone.operation);
+        }
+        app.put(next,"config");
+      };
+    };
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error ?? Error("La conexión cambió. Vuelve a abrir Gestión."));
+  });
+}
+
 async function setupPrivateIntake() {
   const panel = document.createElement("details");
   const heading = document.createElement("summary");
@@ -749,7 +779,9 @@ async function setupPrivateIntake() {
   activate.textContent = "Activar al confirmar Windows";
   const result = document.createElement("p");
   result.setAttribute("role","status");
-  panel.append(heading,prepare,activate,result);
+  const rescue = document.createElement("button");
+  rescue.textContent = "Recuperar envío pendiente";
+  panel.append(heading,prepare,activate,rescue,result);
   element("ajustes").append(panel);
   const show = id => { result.textContent = "Identificador para Windows · " + id; };
   let candidate = await storage("app","get","private-intake");
@@ -779,6 +811,22 @@ async function setupPrivateIntake() {
       await checkIntakeFolder(candidate);
       show(candidate);
     } finally { prepare.disabled = false; }
+  });
+  rescue.onclick = guarded(async () => {
+    checkSession();
+    pending = true;
+    try {
+      if (!candidate || snapshot?.entrada_privada !== candidate)
+        throw Error("Falta la confirmación de Windows. El envío sigue en el teléfono.");
+      if (candidate === config.inbox)
+        throw Error("La carpeta privada ya está activa. Usa Conectar con Drive.");
+      await checkIntakeFolder(candidate);
+      const next = {...config,inbox:candidate};
+      await moveReservedQueue(config,next);
+      config = next;
+      element("entrada").value = candidate;
+    } finally { pending = false; }
+    await sync();
   });
   activate.onclick = guarded(async () => {
     checkSession();
