@@ -11,7 +11,8 @@ const ID = /^[a-zA-Z0-9_-]{10,150}$/;
 let db, config, snapshot, token, expires = 0, oauth, pending = false;
 let pages = [];
 let view = "inicio";
-let visibleRows = 100;
+let detail = null;
+let visibleRows = 30;
 const eur = new Intl.NumberFormat("es-ES", {style: "currency", currency: "EUR"});
 const labels = {
   party:"Tercero", number:"Factura", date:"Fecha", total:"Total", sentido:"Sentido", name:"Proveedor",
@@ -21,7 +22,7 @@ const labels = {
   origen:"Origen", archivo:"Archivo", id:"Referencia", desk:"Caja", opening:"Fondo inicial",
   cash_sales:"Ventas en efectivo", other_in:"Otros ingresos", expenses:"Gastos", withdrawals:"Retiradas",
   physical:"Efectivo contado", expected:"Efectivo esperado", difference:"Diferencia", account:"Cuenta",
-  description:"Concepto", amount:"Importe"
+  description:"Concepto", amount:"Importe", until:"Hasta", received:"Recepción"
 };
 const money = new Set(["total", "net", "gross", "vat", "ingresos", "gastos", "resultado", "cuota_anual", "saldo_4T", "opening", "cash_sales", "other_in", "expenses", "withdrawals", "physical", "expected", "difference", "amount"]);
 
@@ -341,9 +342,11 @@ async function sync() {
   }
 }
 
-function setView(next) {
+function setView(next, breakdown = null) {
   view = next;
+  detail = breakdown;
   for (const id of ["inicio","ajustes"]) element(id).hidden = next !== id;
+  element("captura").hidden = next !== "ajustes";
   const lists = !["inicio","ajustes"].includes(next);
   element("consultar").hidden = !lists;
   element("alternar-facturas").hidden = !["envios","facturas"].includes(next);
@@ -354,72 +357,124 @@ function setView(next) {
   }
   if (lists) {
     element("apartado").value = next;
-    element("titulo-apartado").textContent = element("apartado").selectedOptions[0].textContent;
+    element("titulo-apartado").textContent = breakdown?.label ?? element("apartado").selectedOptions[0].textContent;
     element("alternar-facturas").textContent = next === "facturas" ? "Ver bandeja de revisión" : "Ver facturas registradas";
   }
-  visibleRows = 100;
+  visibleRows = 30;
   render();
 }
 
+function selectedRange() {
+  const year = Number(element("ejercicio").value);
+  const period = element("periodo").value;
+  const month = period.startsWith("T") ? (Number(period[1])-1)*3+1 : Number(period) || 1;
+  const count = period.startsWith("T") ? 3 : period ? 1 : 12;
+  const first = new Date(Date.UTC(year,month-1,1));
+  const last = new Date(Date.UTC(year,month-1+count,0));
+  const iso = date => date.toISOString().slice(0,10);
+  if (period === "dia") {
+    const day = element("dia").value;
+    if (!day.startsWith(year + "-")) return null;
+    return {start:day,end:day,days:1,months:0};
+  }
+  return {start:iso(first),end:iso(last),days:(last-first)/86400000+1,months:count};
+}
+
 function periodMatches(row) {
-  const match = /^(\d{4})-(\d{2})/.exec(row.date ?? "");
-  const year = String(row.ejercicio ?? match?.[1] ?? "");
-  const month = String(row.mes ?? Number(match?.[2]));
-  return (!year || !element("ejercicio").value || year === element("ejercicio").value) &&
-    (!element("periodo").value || month === "NaN" || month === element("periodo").value);
+  const range = selectedRange();
+  if (!range) return false;
+  if (row.until) return row.date >= range.start && row.until <= range.end;
+  if (row.mes && row.ejercicio) {
+    const first = String(row.ejercicio)+"-"+String(row.mes).padStart(2,"0")+"-01";
+    return Boolean(range.months && first >= range.start && first <= range.end);
+  }
+  const date = row.date || row.received;
+  if (date) return date >= range.start && date <= range.end;
+  if (row.ejercicio) return !element("periodo").value && String(row.ejercicio) === element("ejercicio").value;
+  return !element("periodo").value;
+}
+
+function knownMoney(value) {
+  return value == null || value === "" || !Number.isFinite(Number(value)) ? null : Math.round(Number(value)*100);
 }
 
 function showEconomy() {
   const sources = snapshot ?? {};
   const yearSelect = element("ejercicio");
   const years = [...new Set(Object.values(sources).filter(Array.isArray).flatMap(rows =>
-    rows.map(row => String(row.ejercicio ?? /^(\d{4})-/.exec(row.date ?? "")?.[1] ?? ""))))].filter(Boolean).sort().reverse();
+    rows.map(row => String(row.ejercicio ?? /^(\d{4})-/.exec(row.date ?? row.received ?? "")?.[1] ?? ""))))].filter(Boolean).sort().reverse();
   if ([...yearSelect.options].map(item => item.value).join() !== years.join()) {
     const current = yearSelect.value;
     yearSelect.replaceChildren(...years.map(year => new Option(year,year)));
     if (years.includes(current)) yearSelect.value = current;
   }
-  const closes = (sources.cierres ?? []).filter(periodMatches).sort((a,b) => a.mes - b.mes);
-  const scope = element("periodo").value ? 1 : 12;
-  const sum = (rows,key) => rows.length && rows.every(row => row[key] != null && Number.isFinite(Number(row[key])))
-    ? eur.format(rows.reduce((total,row) => total + Number(row[key]),0)) : "No disponible";
-  const taxes = (sources.impuestos ?? []).filter(row => String(row.ejercicio) === yearSelect.value);
+  const range = selectedRange();
+  const select = (section,predicate=()=>true) => (sources[section] ?? []).filter(row => periodMatches(row) && predicate(row));
+  const pending = row => ["pendiente","revisar","procesando","error","reintentar"].includes(row.estado);
   const dashboard = element("economia");
   dashboard.replaceChildren();
-  for (const [label,value] of [
-    ["Ingresos confirmados",sum(closes,"ingresos")], ["Gastos confirmados",sum(closes,"gastos")],
-    ["Beneficio de cierres",sum(closes,"resultado")], ["Previsión anual de IVA",sum(taxes,"cuota_anual")],
-    ["Cobertura del periodo",closes.length + " de " + scope + " cierres"]
-  ]) {
-    const card = document.createElement("div");
+  function metric(label,section,key,predicate,note, count = false) {
+    const entries = select(section,predicate);
+    const values = entries.map(row => knownMoney(row[key])).filter(value => value !== null);
+    const card = document.createElement("button");
+    card.type = "button";
     card.className = "metrica";
-    const amount = document.createElement("strong");
-    amount.textContent = value;
-    card.append(label,amount);
+    const title = document.createElement("span");
+    title.textContent = label;
+    const value = document.createElement("strong");
+    value.textContent = count && snapshot && range ? String(entries.length) : values.length
+      ? eur.format(values.reduce((sum,cents)=>sum+cents,0)/100) : "No disponible";
+    const coverage = document.createElement("small");
+    coverage.textContent = typeof note === "function" ? note(values.length,entries.length) : note;
+    card.append(title,value,coverage);
+    card.onclick = () => setView(section,{label,predicate});
     dashboard.append(card);
   }
+  const sales = row => knownMoney(row.cash_sales) !== null;
+  const cashNote = slots => known => known+" de "+slots+" cajas con ventas registradas";
+  for (const [desk,label] of [["bar","Caja bar"],["tienda","Caja tienda"]])
+    metric(label,"caja","cash_sales",row => row.desk===desk && sales(row),cashNote(range?.days ?? 0));
+  metric("Total de ambas cajas","caja","cash_sales",sales,cashNote((range?.days ?? 0)*2));
+  for (const [direction,label] of [["emitida","Facturas emitidas"],["recibida","Facturas recibidas"]])
+    metric(label,"facturas","total",row => row.sentido===direction,
+      (known,all) => known+" de "+all+" facturas registradas con importe");
+  metric("Cobros por tarjeta","tarjetas","amount",undefined,
+    known => (range?.months ?? 0) ? known+" liquidaciones del Libro · tras devoluciones" : "El Libro solo recoge totales por periodo");
+  const closingNote = known => range?.months ? known+" de "+range.months+" cierres confirmados" : "Disponible por meses cerrados";
+  metric("Ingresos","cierres","ingresos",undefined,closingNote);
+  metric("Gastos","cierres","gastos",undefined,closingNote);
+  metric("Resultado económico","cierres","resultado",undefined,closingNote);
+  metric("Previsión de IVA","impuestos","cuota_anual",undefined,"Previsión anual · selecciona año completo");
+  metric("Facturas pendientes de revisión","envios","total",pending,"Por fecha de factura o recepción",true);
+
   const chart = element("grafico");
   chart.replaceChildren();
-  const max = Math.max(1,...closes.flatMap(row => [Number(row.ingresos),Number(row.gastos)]).filter(Number.isFinite));
-  for (const row of closes) {
+  const year = Number(yearSelect.value);
+  const months = Array.from({length:12},(_,i) => {
+    const prefix = year+"-"+String(i+1).padStart(2,"0");
+    const values = (sources.caja ?? []).filter(row => row.date.startsWith(prefix)).map(row=>knownMoney(row.cash_sales)).filter(x=>x!==null);
+    return {month:i,count:values.length,total:values.reduce((sum,x)=>sum+x,0),expected:2*new Date(Date.UTC(year,i+1,0)).getUTCDate()};
+  });
+  const max = Math.max(1,...months.map(row=>row.total));
+  if (!year) { chart.textContent = "Sin datos sincronizados."; return; }
+  for (const row of months) {
     const group = document.createElement("div");
-    const month = document.createElement("strong");
-    month.textContent = new Intl.DateTimeFormat("es-ES",{month:"long",timeZone:"UTC"})
-      .format(new Date(Date.UTC(row.ejercicio,row.mes-1,1)));
-    group.append(month);
-    for (const key of ["ingresos","gastos"]) {
-      if (row[key] == null || !Number.isFinite(Number(row[key]))) continue;
-      const label = document.createElement("label");
-      label.className = "fila-grafico";
+    group.className = "fila-grafico";
+    const label = new Intl.DateTimeFormat("es-ES",{month:"short",timeZone:"UTC"})
+      .format(new Date(Date.UTC(year,row.month,1)));
+    group.append(label);
+    if (!row.count) group.append("Pendiente");
+    else {
       const meter = document.createElement("meter");
       meter.max = max;
-      meter.value = Number(row[key]);
-      label.append(labels[key] + " " + eur.format(meter.value),meter);
-      group.append(label);
+      meter.value = row.total;
+      meter.setAttribute("aria-label",label+" · "+eur.format(row.total/100));
+      const info = document.createElement("span");
+      info.append(meter,eur.format(row.total/100)+(row.count < row.expected ? " · parcial" : ""));
+      group.append(info);
     }
     chart.append(group);
   }
-  if (!closes.length) chart.textContent = "No hay cierres confirmados en este periodo.";
 }
 
 function addDetail(article,title,items,fields) {
@@ -453,6 +508,7 @@ function render() {
     return;
   }
   const rows = selected.filter(row =>
+    (!detail?.predicate || detail.predicate(row)) &&
     (view === "proveedores" || periodMatches(row)) &&
     Object.values(row).some(value => String(value).toLocaleLowerCase("es-ES").includes(needle)));
   for (const row of rows.slice(0, visibleRows)) {
@@ -507,9 +563,9 @@ function render() {
     more.type = "button";
     more.textContent = "Ver más resultados";
     more.onclick = () => {
-      visibleRows += 100;
+      visibleRows += 30;
       render();
-      target.children[Math.max(0, visibleRows - 100)]?.scrollIntoView({block: "nearest"});
+      target.children[Math.max(0, visibleRows - 30)]?.scrollIntoView({block: "nearest"});
     };
     target.append(more);
   }
@@ -734,6 +790,9 @@ async function setup() {
   for (let month=1; month<=12; month++)
     element("periodo").add(new Option(new Intl.DateTimeFormat("es-ES",{month:"long",timeZone:"UTC"})
       .format(new Date(Date.UTC(2026,month-1,1))),String(month)));
+  for (let quarter=1; quarter<=4; quarter++) element("periodo").add(new Option("Trimestre "+quarter,"T"+quarter));
+  element("periodo").add(new Option("Día","dia"));
+  element("captura").hidden = true;
   element("navegar").onclick = event => {
     const button = event.target.closest("button[data-view]");
     if (button) { element("buscar").value = ""; setView(button.dataset.view); }
@@ -756,11 +815,15 @@ async function setup() {
   };
   element("guardar").onclick = guarded(save);
   const refreshResults = () => {
-    visibleRows = 100;
+    visibleRows = 30;
     render();
   };
   element("ejercicio").onchange = refreshResults;
-  element("periodo").onchange = refreshResults;
+  element("periodo").onchange = () => {
+    element("selector-dia").hidden = element("periodo").value !== "dia";
+    refreshResults();
+  };
+  element("dia").onchange = refreshResults;
   element("buscar").oninput = refreshResults;
   element("apartado").onchange = refreshResults;
   element("configurar").onclick = guarded(async () => {
@@ -791,7 +854,7 @@ async function setup() {
     announce("Conexión guardada. Pulsa Conectar con Drive.");
   });
   const button = element("enviar");
-  element("acciones").append(button);
+  element("ajustes").append(button);
   button.onclick = () => {
     if (!config) return announce("Configura primero Google Drive.");
     if (!navigator.onLine) return announce("Sin Internet. Los documentos siguen guardados.");
