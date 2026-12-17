@@ -22,7 +22,7 @@ const labels = {
   origen:"Origen", archivo:"Archivo", id:"Referencia", desk:"Caja", opening:"Fondo inicial",
   cash_sales:"Ventas en efectivo", other_in:"Otros ingresos", expenses:"Gastos", withdrawals:"Retiradas",
   physical:"Efectivo contado", expected:"Efectivo esperado", difference:"Diferencia", account:"Cuenta",
-  description:"Concepto", amount:"Importe", until:"Hasta", received:"Recepción"
+  description:"Concepto", categoria:"Categoría", amount:"Importe", until:"Hasta", received:"Recepción"
 };
 const money = new Set(["total", "net", "gross", "vat", "ingresos", "gastos", "resultado", "cuota_anual", "saldo_4T", "opening", "cash_sales", "other_in", "expenses", "withdrawals", "physical", "expected", "difference", "amount"]);
 
@@ -454,7 +454,12 @@ function showEconomy() {
   const closingNote = known => range?.months ? known+" de "+range.months+" cierres confirmados" : "Disponible por meses cerrados";
   metric("Ingresos","cierres","ingresos",undefined,closingNote);
   metric("Gastos","cierres","gastos",undefined,closingNote);
-  metric("Resultado económico","cierres","resultado",undefined,closingNote);
+  metric("Gastos de personal","personal","amount",undefined,
+    known => range?.months ? known+" periodos con coste registrado en el Libro" : "El Libro publica costes mensuales");
+  metric("Gastos menores del Libro","gastos_menores","amount",undefined,"Solo importes de la columna «Importe a sumar»");
+  metric("Cobros por conciliar","pagos_pendientes","amount",row=>row.sentido==="emitida","Saldo según conciliación, por fecha de factura");
+  metric("Pagos por conciliar","pagos_pendientes","amount",row=>row.sentido==="recibida","Saldo según conciliación, por fecha de factura");
+  metric("Resultado confirmado","cierres","resultado",undefined,closingNote);
   metric("Previsión de IVA","impuestos","cuota_anual",undefined,"Previsión anual · selecciona año completo");
   metric("Facturas pendientes de revisión","envios","total",pending,"Por fecha de factura o recepción",true);
 
