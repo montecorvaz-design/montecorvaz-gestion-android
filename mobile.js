@@ -312,8 +312,9 @@ async function clearConfirmed(rows) {
 }
 
 async function sync() {
-  if (pending || !config || !navigator.onLine || Date.now() >= expires) return;
+  if (pending || !config || !navigator.onLine || !token || Date.now() >= expires) return;
   pending = true;
+  announce("Actualizando datos de Drive…");
   try {
     let uploadError;
     try {
@@ -344,8 +345,10 @@ async function sync() {
     if (uploadError) {
       const status = file ? "Consulta actualizada. " : "";
       announce(status + uploadError.message);
+    } else if (!file) {
+      announce("Drive conectado. No hay una publicación de Windows disponible.");
     } else {
-      announce("Drive sincronizado. Los documentos nuevos aparecerán al procesarlos Windows.");
+      announce("Datos sincronizados con Drive.");
     }
   } finally {
     pending = false;
@@ -929,9 +932,13 @@ async function setup() {
   });
   const button = element("enviar");
   element("ajustes").append(button);
-  button.onclick = () => {
-    if (!config) return announce("Configura primero Google Drive.");
-    if (!navigator.onLine) return announce("Sin Internet. Los documentos siguen guardados.");
+  const refresh = document.createElement("button");
+  refresh.type = "button";
+  refresh.textContent = "Actualizar datos";
+  element("acciones").append(refresh);
+  button.onclick = refresh.onclick = () => {
+    if (!config) return announce("Configura primero Google Drive en Ajustes.");
+    if (!navigator.onLine) return showOffline();
     if (Date.now() < expires) return sync().catch(report);
     if (!window.google?.accounts?.oauth2) {
       loadGoogle();
@@ -946,18 +953,25 @@ async function setup() {
       }, error_callback:() => announce("No se completó el inicio de sesión de Google.")});
     oauth.requestAccessToken({prompt:""});
   };
-  window.addEventListener("online", guarded(async () => {
-    if (!config) return;
+  function showOffline() {
+    announce("Sin conexión. Se conservan los últimos datos recibidos y los documentos guardados.");
+  }
+  const refreshWhileOpen = guarded(async () => {
+    if (document.visibilityState !== "visible" || !config) return;
+    if (!navigator.onLine) return showOffline();
     if (!token || Date.now() >= expires) {
-      announce("Conexión recuperada. Conecta con Drive para reanudar los envíos guardados.");
+      announce("Pulsa Actualizar datos para conectar con Drive.");
       return;
     }
     await sync();
-  }));
-  window.addEventListener("focus", guarded(sync));
-  window.setInterval(guarded(sync), 120_000);
+  });
+  window.addEventListener("online", refreshWhileOpen);
+  window.addEventListener("offline", showOffline);
+  document.addEventListener("visibilitychange", refreshWhileOpen);
+  window.setInterval(refreshWhileOpen, 60_000);
   render();
   await queueCount();
+  await refreshWhileOpen();
 }
 
 function loadGoogle() {
